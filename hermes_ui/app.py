@@ -5,6 +5,7 @@ import base64
 import logging
 import math
 import os
+import sqlite3
 import tempfile
 import time
 from decimal import Decimal
@@ -20,6 +21,7 @@ from automations.download_danfe import (
     download_individual,
     normalize_access_key,
 )
+from automations.payroll_event_settings import configured_exclusions, set_event_exclusion
 from hermes_ui.auth import (
     LOGIN_ATTEMPT_LIMITER,
     AuthenticationConfigurationError,
@@ -234,6 +236,11 @@ class AutomationView:
                 self.output_format,
                 self.export_button,
                 self.details_button,
+                ft.Button(
+                    "Eventos desconsiderados",
+                    visible=self.spec.key == "folha",
+                    on_click=self._show_payroll_event_settings,
+                ),
                 ft.Button("Limpar", icon=ft.Icons.DELETE_OUTLINE, on_click=self._clear),
             ],
             spacing=6,
@@ -1170,6 +1177,73 @@ class AutomationView:
             actions=[ft.Button("Fechar", on_click=lambda _: self.page.pop_dialog())],
         )
         self.page.show_dialog(dialog)
+
+    def _show_payroll_event_settings(self, _event=None) -> None:
+        def list_text(codes: frozenset[str]) -> str:
+            return ", ".join(sorted(codes, key=int)) or "Nenhum código adicionado pela tela."
+
+        try:
+            codes = configured_exclusions()
+        except (OSError, sqlite3.Error):
+            LOGGER.exception("Falha ao carregar a lista de eventos da folha.")
+            self._show_error(ValueError("Não foi possível carregar os eventos desconsiderados."))
+            return
+
+        field = ft.TextField(label="Código do evento", keyboard_type=ft.KeyboardType.NUMBER)
+        saved = ft.Text(list_text(codes), selectable=True)
+        feedback = ft.Text()
+
+        def save(excluded: bool) -> None:
+            field.error_text = None
+            feedback.value = ""
+            try:
+                changed = set_event_exclusion(field.value or "", excluded)
+                saved.value = list_text(configured_exclusions())
+            except ValueError as error:
+                field.error_text = str(error)
+            except (OSError, sqlite3.Error):
+                LOGGER.exception("Falha ao atualizar a lista de eventos da folha.")
+                field.error_text = "Não foi possível atualizar a lista. Tente novamente."
+            else:
+                if changed:
+                    field.value = ""
+                    feedback.value = "Lista atualizada. A alteração vale no próximo processamento."
+                else:
+                    feedback.value = (
+                        "Código já adicionado pela tela."
+                        if excluded else "Código não consta na lista adicionada pela tela."
+                    )
+            self.page.update()
+
+        field.on_submit = lambda _: save(True)
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title="Eventos desconsiderados",
+                content=ft.Container(
+                    width=400,
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "A lista vale para todas as folhas processadas no HERMES. "
+                                "Adicione somente códigos que não devem gerar lançamentos."
+                            ),
+                            field,
+                            ft.Text("Códigos adicionados pela tela", weight=ft.FontWeight.BOLD),
+                            saved,
+                            feedback,
+                        ],
+                        tight=True,
+                        scroll=ft.ScrollMode.AUTO,
+                    ),
+                ),
+                actions=[
+                    ft.Button("Fechar", on_click=lambda _: self.page.pop_dialog()),
+                    ft.Button("Remover código", on_click=lambda _: save(False)),
+                    ft.FilledButton("Adicionar", on_click=lambda _: save(True)),
+                ],
+            )
+        )
 
     def _show_payroll_warnings(self) -> None:
         events = self.result.unparameterized_events

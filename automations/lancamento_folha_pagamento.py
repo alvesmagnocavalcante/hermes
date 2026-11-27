@@ -5,7 +5,7 @@ import os
 import re
 import warnings
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -22,6 +22,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from automations.common import money, normalize_key as normalize
 from automations.common import report_decimal as decimal_value
 from automations.excel_reader import load_workbook_compatible as load_workbook
+from automations.payroll_event_settings import configured_exclusions
 
 SOURCE_LABELS = {
     "summary": "Folha mensal",
@@ -898,6 +899,10 @@ def analyze(paths: list[Path]) -> PayrollResult:
     )
     sources = {kind: read_tabular(grouped[kind][0]) for kind in selected_sources}
     mappings = read_mappings(template)
+    custom_exclusions = configured_exclusions()
+    mappings = replace(
+        mappings, excluded_events=mappings.excluded_events | custom_exclusions
+    )
     period_end = extract_period(sources["summary"])
     earnings, deductions, net_payable = extract_payroll_totals(sources["summary"])
     monthly_liquid = extract_liquid_total(sources["monthly_liquid"])
@@ -1022,7 +1027,7 @@ def analyze(paths: list[Path]) -> PayrollResult:
                 )
             )
     rates, validation = build_rates(
-        monthly,
+        [row for row in monthly if row.event not in custom_exclusions],
         mappings,
         extract_inss_total(sources["inss"]),
         extract_fgts_total(sources["fgts"]),

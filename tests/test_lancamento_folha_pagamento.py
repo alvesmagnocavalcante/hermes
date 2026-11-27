@@ -3,6 +3,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 from reportlab.pdfgen import canvas
@@ -15,6 +16,7 @@ from automations.lancamento_folha_pagamento import (
     PostingRow,
     UnparameterizedEvent,
     accepts_intermittent_liquid,
+    analyze,
     build_rates,
     extract_company,
     extract_liquid_total,
@@ -30,9 +32,66 @@ from automations.lancamento_folha_pagamento import (
     save_excel,
     select_parameterized_events,
 )
+from automations.payroll_event_settings import configured_exclusions, set_event_exclusion
 
 
 class PayrollSourceSelectionTest(TestCase):
+    def test_configured_exclusions_apply_to_the_next_payroll_run(self):
+        with TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"HERMES_DATA_DIR": directory}
+        ), patch(
+            "automations.lancamento_folha_pagamento.read_mappings",
+            return_value=Mappings(
+                descriptions={"SALARIO", "AJUSTE"},
+                events={"1": ("D", "C"), "8531": ("D", "C")},
+                organograms={},
+                organogram_codes={"001": ("0101", "Administração")},
+                provisions={},
+                vacations={},
+                rate_totals={},
+                excluded_events=NON_ACCOUNTING_EVENTS,
+            ),
+        ):
+            reports = {
+                "folha": "Relação de Cálculo\nPeríodo: 31/10/2026\n"
+                "Organograma: 001 - Administração\nTotal IRRF\n"
+                "1;Salário;;100,00\n8531;Ajuste;;25,00\n"
+                "8532;Informativo;;15,00\n8533;Evento novo;;10,00\n"
+                "FGTS;Líquido;100,00\n",
+                "liquido": "Relação de Líquidos a Pagar\n"
+                "Período: 31/10/2026 - Tp: 1 - Mensal\nRegistros para Empresa 1;100,00\n",
+                "inss": "Demonstrativo de INSS\n",
+                "fgts": "Relação de Eventos\n",
+                "irrf": "Relação de IRRF dos Empregados\n",
+                "ferias": "Provisão de Férias\n",
+                "decimo": "Provisão 13\n",
+            }
+            paths = []
+            for name, content in reports.items():
+                path = Path(directory) / f"{name}.csv"
+                path.write_text(content, encoding="utf-8")
+                paths.append(path)
+
+            self.assertEqual(configured_exclusions(), frozenset())
+            self.assertTrue(set_event_exclusion("08531", True))
+            self.assertTrue(set_event_exclusion("8532", True))
+            self.assertFalse(set_event_exclusion("8531", True))
+            with self.assertRaises(ValueError):
+                set_event_exclusion("8531,8533", True)
+
+            result = analyze(paths)
+            self.assertEqual([row.event for row in result.rows], ["1"])
+            self.assertEqual([event.event for event in result.unparameterized_events], ["8533"])
+            self.assertEqual(result.liquid_difference, Decimal("0"))
+
+            self.assertTrue(set_event_exclusion("8531", False))
+            self.assertTrue(set_event_exclusion("8532", False))
+            result = analyze(paths)
+            self.assertEqual({row.event for row in result.rows}, {"1", "8531"})
+            self.assertEqual(
+                [event.event for event in result.unparameterized_events], ["8532", "8533"]
+            )
+
     def test_default_template_contains_additional_event_mappings(self):
         mappings = read_mappings(DEFAULT_TEMPLATE)
 

@@ -31,6 +31,7 @@ services:
     volumes:
       - ./nginx/.htpasswd:/run/secrets/hermes_htpasswd:ro
       - ./.logfire:/app/.logfire:ro
+      - hermes_data:/home/hermes/.hermes
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -71,3 +72,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  hermes_data:

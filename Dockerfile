@@ -31,6 +31,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid 10001 hermes
+RUN install -d -o hermes -g hermes -m 0700 /home/hermes/.hermes
 
 WORKDIR /app
 
