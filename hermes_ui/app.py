@@ -21,6 +21,7 @@ from automations.download_danfe import (
     download_individual,
     normalize_access_key,
 )
+from automations.lancamento_folha_pagamento import NON_ACCOUNTING_EVENTS
 from automations.payroll_event_settings import configured_exclusions, set_event_exclusion
 from hermes_ui.auth import (
     LOGIN_ATTEMPT_LIMITER,
@@ -1179,9 +1180,6 @@ class AutomationView:
         self.page.show_dialog(dialog)
 
     def _show_payroll_event_settings(self, _event=None) -> None:
-        def list_text(codes: frozenset[str]) -> str:
-            return ", ".join(sorted(codes, key=int)) or "Nenhum código adicionado pela tela."
-
         try:
             codes = configured_exclusions()
         except (OSError, sqlite3.Error):
@@ -1190,24 +1188,46 @@ class AutomationView:
             return
 
         field = ft.TextField(label="Código do evento", keyboard_type=ft.KeyboardType.NUMBER)
-        saved = ft.Text(list_text(codes), selectable=True)
+        saved = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO)
+        saved_area = ft.Container(content=saved)
         feedback = ft.Text()
 
-        def save(excluded: bool) -> None:
+        def show_codes(current_codes: frozenset[str]) -> None:
+            saved_area.height = min(len(current_codes) * 44, 176) if current_codes else 24
+            saved.controls = [
+                ft.Row(
+                    [
+                        ft.Text(code, expand=True),
+                        ft.Button(
+                            "Remover",
+                            tooltip=f"Remover código {code}",
+                            on_click=lambda _, selected_code=code: save(selected_code, False),
+                        ),
+                    ],
+                    height=44,
+                )
+                for code in sorted(current_codes, key=int)
+            ] or [ft.Text("Nenhum código adicionado pela tela.")]
+
+        def save(code: str, excluded: bool) -> None:
             field.error_text = None
             feedback.value = ""
             try:
-                changed = set_event_exclusion(field.value or "", excluded)
-                saved.value = list_text(configured_exclusions())
+                changed = set_event_exclusion(code, excluded)
+                show_codes(configured_exclusions())
             except ValueError as error:
                 field.error_text = str(error)
             except (OSError, sqlite3.Error):
                 LOGGER.exception("Falha ao atualizar a lista de eventos da folha.")
-                field.error_text = "Não foi possível atualizar a lista. Tente novamente."
+                feedback.value = "Não foi possível atualizar a lista. Tente novamente."
             else:
                 if changed:
-                    field.value = ""
-                    feedback.value = "Lista atualizada. A alteração vale no próximo processamento."
+                    if excluded:
+                        field.value = ""
+                    if not excluded and code in NON_ACCOUNTING_EVENTS:
+                        feedback.value = f"{code} removido da lista. O código continua na regra padrão."
+                    else:
+                        feedback.value = "Lista atualizada. A alteração vale no próximo processamento."
                 else:
                     feedback.value = (
                         "Código já adicionado pela tela."
@@ -1215,7 +1235,8 @@ class AutomationView:
                     )
             self.page.update()
 
-        field.on_submit = lambda _: save(True)
+        show_codes(codes)
+        field.on_submit = lambda _: save(field.value or "", True)
         self.page.show_dialog(
             ft.AlertDialog(
                 modal=True,
@@ -1230,17 +1251,15 @@ class AutomationView:
                             ),
                             field,
                             ft.Text("Códigos adicionados pela tela", weight=ft.FontWeight.BOLD),
-                            saved,
+                            saved_area,
                             feedback,
                         ],
                         tight=True,
-                        scroll=ft.ScrollMode.AUTO,
                     ),
                 ),
                 actions=[
                     ft.Button("Fechar", on_click=lambda _: self.page.pop_dialog()),
-                    ft.Button("Remover código", on_click=lambda _: save(False)),
-                    ft.FilledButton("Adicionar", on_click=lambda _: save(True)),
+                    ft.FilledButton("Adicionar", on_click=lambda _: save(field.value or "", True)),
                 ],
             )
         )
