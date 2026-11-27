@@ -354,6 +354,20 @@ class PayrollSourceSelectionTest(TestCase):
             ["999"],
         )
 
+        candidates.append(
+            PostingRow(
+                "Folha mensal", 12, "", "CC", "", "4009",
+                "Evento desconsiderado", "", "", Decimal("25"),
+            )
+        )
+        self.assertEqual(
+            [
+                event.event
+                for event in find_unparameterized_events(candidates, NON_ACCOUNTING_EVENTS)
+            ],
+            ["999"],
+        )
+
     def test_unknown_events_outside_target_section_do_not_change_exclusions(self):
         mappings = Mappings(
             descriptions={"SALARIO"},

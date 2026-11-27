@@ -78,6 +78,7 @@ NON_ACCOUNTING_EVENTS = frozenset(
         "4001",
         "4002",
         "4006",
+        "4009",
     }
 )
 
