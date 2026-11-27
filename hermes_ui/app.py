@@ -22,7 +22,13 @@ from automations.download_danfe import (
     normalize_access_key,
 )
 from automations.lancamento_folha_pagamento import NON_ACCOUNTING_EVENTS
-from automations.payroll_event_settings import configured_exclusions, set_event_exclusion
+from automations.payroll_event_settings import (
+    configured_event_settings,
+    configured_exclusions,
+    remove_event_mapping,
+    save_event_mapping,
+    set_event_exclusion,
+)
 from hermes_ui.auth import (
     LOGIN_ATTEMPT_LIMITER,
     AuthenticationConfigurationError,
@@ -238,7 +244,7 @@ class AutomationView:
                 self.export_button,
                 self.details_button,
                 ft.Button(
-                    "Eventos desconsiderados",
+                    "Eventos da folha",
                     visible=self.spec.key == "folha",
                     on_click=self._show_payroll_event_settings,
                 ),
@@ -1237,6 +1243,11 @@ class AutomationView:
 
         show_codes(codes)
         field.on_submit = lambda _: save(field.value or "", True)
+
+        def open_mappings(_event) -> None:
+            self.page.pop_dialog()
+            self._show_payroll_event_mappings()
+
         self.page.show_dialog(
             ft.AlertDialog(
                 modal=True,
@@ -1249,6 +1260,7 @@ class AutomationView:
                                 "A lista vale para todas as folhas processadas no HERMES. "
                                 "Adicione somente códigos que não devem gerar lançamentos."
                             ),
+                            ft.Button("Parametrizar eventos", on_click=open_mappings),
                             field,
                             ft.Text("Códigos adicionados pela tela", weight=ft.FontWeight.BOLD),
                             saved_area,
@@ -1260,6 +1272,88 @@ class AutomationView:
                 actions=[
                     ft.Button("Fechar", on_click=lambda _: self.page.pop_dialog()),
                     ft.FilledButton("Adicionar", on_click=lambda _: save(field.value or "", True)),
+                ],
+            )
+        )
+
+    def _show_payroll_event_mappings(self) -> None:
+        field = ft.TextField(label="Cole a parametrização", multiline=True, min_lines=2, max_lines=3)
+        saved = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO)
+        saved_area = ft.Container(content=saved)
+        feedback = ft.Text()
+
+        def refresh() -> None:
+            _, mappings = configured_event_settings()
+            saved_area.height = min(len(mappings) * 52, 156) if mappings else 24
+            saved.controls = [
+                ft.Row(
+                    [
+                        ft.Text(f"{code} · D {debit} · C {credit}", expand=True),
+                        ft.Button(
+                            "Remover",
+                            tooltip=f"Remover parametrização do evento {code}",
+                            on_click=lambda _, selected_code=code: save(selected_code),
+                        ),
+                    ],
+                    height=52,
+                )
+                for code, (debit, credit) in sorted(mappings.items(), key=lambda item: int(item[0]))
+            ] or [ft.Text("Nenhuma parametrização adicionada pela tela.")]
+
+        def save(remove_code: str | None = None) -> None:
+            field.error_text = None
+            feedback.value = ""
+            try:
+                if remove_code is None:
+                    code = save_event_mapping(field.value or "")
+                    message = f"Evento {code} salvo. Reprocesse a folha para aplicar."
+                else:
+                    remove_event_mapping(remove_code)
+                    message = f"Parametrização do evento {remove_code} removida da lista."
+                refresh()
+            except ValueError as error:
+                field.error_text = str(error)
+            except (OSError, sqlite3.Error):
+                LOGGER.exception("Falha ao gravar a parametrização da folha.")
+                feedback.value = "Não foi possível atualizar a parametrização."
+            else:
+                if remove_code is None:
+                    field.value = ""
+                feedback.value = message
+            self.page.update()
+
+        try:
+            refresh()
+        except (OSError, sqlite3.Error):
+            LOGGER.exception("Falha ao carregar a parametrização da folha.")
+            self._show_error(ValueError("Não foi possível carregar a parametrização dos eventos."))
+            return
+
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title="Parametrizar eventos",
+                content=ft.Container(
+                    width=440,
+                    content=ft.Column(
+                        [
+                            ft.Text("Cole um evento por vez. Exemplo: 4009 - D 201010101 / C 201010602"),
+                            field,
+                            ft.Text(
+                                "Salvar atualiza as contas do evento para todas as folhas. "
+                                "O cadastro remove a exclusão feita pela tela. "
+                                "As exclusões do modelo da folha continuam valendo."
+                            ),
+                            ft.Text("Parametrizações adicionadas pela tela", weight=ft.FontWeight.BOLD),
+                            saved_area,
+                            feedback,
+                        ],
+                        tight=True,
+                    ),
+                ),
+                actions=[
+                    ft.Button("Fechar", on_click=lambda _: self.page.pop_dialog()),
+                    ft.FilledButton("Salvar", on_click=lambda _: save()),
                 ],
             )
         )

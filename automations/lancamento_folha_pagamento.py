@@ -22,7 +22,10 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from automations.common import money, normalize_key as normalize
 from automations.common import report_decimal as decimal_value
 from automations.excel_reader import load_workbook_compatible as load_workbook
-from automations.payroll_event_settings import configured_exclusions
+from automations.payroll_event_settings import (
+    REQUIRED_MONTHLY_EVENT_ACCOUNTS,
+    configured_event_settings,
+)
 
 SOURCE_LABELS = {
     "summary": "Folha mensal",
@@ -79,7 +82,6 @@ NON_ACCOUNTING_EVENTS = frozenset(
         "4001",
         "4002",
         "4006",
-        "4009",
     }
 )
 
@@ -317,6 +319,7 @@ def read_mappings(path: Path) -> Mappings:
                     _account(sheet.cell(row, 7).value),
                     _account(sheet.cell(row, 8).value),
                 )
+        events.update(REQUIRED_MONTHLY_EVENT_ACCOUNTS)
 
         organograms: dict[str, tuple[str, str]] = {}
         organogram_codes: dict[str, tuple[str, str]] = {}
@@ -360,6 +363,7 @@ def read_mappings(path: Path) -> Mappings:
             for row in range(3, sheet.max_row + 1)
             if sheet.cell(row, 16).value is not None
         ) | frozenset(VACATION_EVENT_MAPPINGS) | NON_ACCOUNTING_EVENTS
+        excluded_events = excluded_events.difference(REQUIRED_MONTHLY_EVENT_ACCOUNTS)
 
         rate_events = (
             ("REF INSS MENSAL", 16),
@@ -595,7 +599,9 @@ def find_unparameterized_events(
 
 
 def select_parameterized_events(
-    rows: list[PostingRow], mappings: Mappings
+    rows: list[PostingRow],
+    mappings: Mappings,
+    configured_codes: frozenset[str] = frozenset(),
 ) -> list[PostingRow]:
     """Mantém no resultado contábil somente os eventos previstos no de/para.
 
@@ -604,7 +610,11 @@ def select_parameterized_events(
     devem reduzir o indicador de qualidade.
     """
     return [
-        row for row in rows if normalize(row.description) in mappings.descriptions
+        row
+        for row in rows
+        if row.event in REQUIRED_MONTHLY_EVENT_ACCOUNTS
+        or row.event in configured_codes
+        or normalize(row.description) in mappings.descriptions
     ]
 
 
@@ -899,9 +909,16 @@ def analyze(paths: list[Path]) -> PayrollResult:
     )
     sources = {kind: read_tabular(grouped[kind][0]) for kind in selected_sources}
     mappings = read_mappings(template)
-    custom_exclusions = configured_exclusions()
+    custom_exclusions, custom_accounts = configured_event_settings()
+    custom_accounts = {
+        code: accounts
+        for code, accounts in custom_accounts.items()
+        if code not in mappings.excluded_events
+    }
     mappings = replace(
-        mappings, excluded_events=mappings.excluded_events | custom_exclusions
+        mappings,
+        events=mappings.events | custom_accounts,
+        excluded_events=mappings.excluded_events | custom_exclusions,
     )
     period_end = extract_period(sources["summary"])
     earnings, deductions, net_payable = extract_payroll_totals(sources["summary"])
@@ -969,7 +986,9 @@ def analyze(paths: list[Path]) -> PayrollResult:
     unparameterized_events = find_unparameterized_events(
         monthly_candidates, mappings.excluded_events
     )
-    monthly = select_parameterized_events(monthly_candidates, mappings)
+    monthly = select_parameterized_events(
+        monthly_candidates, mappings, frozenset(custom_accounts)
+    )
     vacation_provision, vacation_ignored = parse_provision(
         sources["vacation_provision"], mappings, False
     )

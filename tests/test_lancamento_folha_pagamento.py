@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,7 +34,14 @@ from automations.lancamento_folha_pagamento import (
     save_excel,
     select_parameterized_events,
 )
-from automations.payroll_event_settings import configured_exclusions, set_event_exclusion
+from automations.payroll_event_settings import (
+    REQUIRED_MONTHLY_EVENT_ACCOUNTS,
+    configured_event_settings,
+    configured_exclusions,
+    remove_event_mapping,
+    save_event_mapping,
+    set_event_exclusion,
+)
 
 
 class PayrollSourceSelectionTest(TestCase):
@@ -43,7 +52,11 @@ class PayrollSourceSelectionTest(TestCase):
             "automations.lancamento_folha_pagamento.read_mappings",
             return_value=Mappings(
                 descriptions={"SALARIO", "AJUSTE"},
-                events={"1": ("D", "C"), "8531": ("D", "C")},
+                events={
+                    "1": ("D", "C"),
+                    "8531": ("D", "C"),
+                    **REQUIRED_MONTHLY_EVENT_ACCOUNTS,
+                },
                 organograms={},
                 organogram_codes={"001": ("0101", "Administração")},
                 provisions={},
@@ -57,6 +70,7 @@ class PayrollSourceSelectionTest(TestCase):
                 "Organograma: 001 - Administração\nTotal IRRF\n"
                 "1;Salário;;100,00\n8531;Ajuste;;25,00\n"
                 "8532;Informativo;;15,00\n8533;Evento novo;;10,00\n"
+                "4009;Descrição que não está no de/para;;25,50\n"
                 "FGTS;Líquido;100,00\n",
                 "liquido": "Relação de Líquidos a Pagar\n"
                 "Período: 31/10/2026 - Tp: 1 - Mensal\nRegistros para Empresa 1;100,00\n",
@@ -78,16 +92,48 @@ class PayrollSourceSelectionTest(TestCase):
             self.assertFalse(set_event_exclusion("8531", True))
             with self.assertRaises(ValueError):
                 set_event_exclusion("8531,8533", True)
+            with self.assertRaisesRegex(ValueError, "4009"):
+                set_event_exclusion("04009", True)
+            # Simula um cadastro feito pela interface antes da correção.
+            database = Path(directory) / "payroll_events.sqlite3"
+            with closing(sqlite3.connect(database)) as connection, connection:
+                connection.execute("INSERT INTO excluded_events(code) VALUES ('4009')")
 
             result = analyze(paths)
-            self.assertEqual([row.event for row in result.rows], ["1"])
+            self.assertEqual({row.event for row in result.rows}, {"1", "4009"})
+            event = next(row for row in result.rows if row.event == "4009")
+            self.assertTrue(event.ready)
+            self.assertEqual((event.debit, event.credit), ("201010101", "201010602"))
+            self.assertEqual(event.value, Decimal("25.50"))
             self.assertEqual([event.event for event in result.unparameterized_events], ["8533"])
             self.assertEqual(result.liquid_difference, Decimal("0"))
 
-            self.assertTrue(set_event_exclusion("8531", False))
-            self.assertTrue(set_event_exclusion("8532", False))
+            self.assertEqual(
+                save_event_mapping("Evento 8532 - débito da conta 2.01.01.01.01 e crédito da conta 201010602"),
+                "8532",
+            )
+            self.assertNotIn("8532", configured_exclusions())
+            with self.assertRaisesRegex(ValueError, "Remova a parametrização"):
+                set_event_exclusion("8532", True)
+            self.assertEqual(save_event_mapping("8532\t201010101\t201010603"), "8532")
+            with self.assertRaises(ValueError):
+                save_event_mapping("8532 D 201010101 / C conta inválida")
+            self.assertEqual(
+                configured_event_settings()[1],
+                {"8532": ("201010101", "201010603")},
+            )
             result = analyze(paths)
-            self.assertEqual({row.event for row in result.rows}, {"1", "8531"})
+            posting = next(row for row in result.rows if row.event == "8532")
+            self.assertTrue(posting.ready)
+            self.assertEqual(
+                (posting.debit, posting.credit), ("201010101", "201010603")
+            )
+            self.assertEqual([event.event for event in result.unparameterized_events], ["8533"])
+
+            remove_event_mapping("8532")
+            self.assertTrue(set_event_exclusion("8531", False))
+            result = analyze(paths)
+            self.assertEqual({row.event for row in result.rows}, {"1", "8531", "4009"})
             self.assertEqual(
                 [event.event for event in result.unparameterized_events], ["8532", "8533"]
             )
@@ -98,6 +144,8 @@ class PayrollSourceSelectionTest(TestCase):
         self.assertEqual(mappings.events["271"], ("302020101", "201010101"))
         self.assertEqual(mappings.events["311"], ("101020104", "201010101"))
         self.assertEqual(mappings.events["359"], ("201010601", "201010103"))
+        self.assertEqual(mappings.events["4009"], ("201010101", "201010602"))
+        self.assertNotIn("4009", mappings.excluded_events)
         self.assertEqual(
             mappings.vacations["359"],
             ("Horas Férias Noturnas", "201010601", "201010103"),
@@ -415,7 +463,7 @@ class PayrollSourceSelectionTest(TestCase):
 
         candidates.append(
             PostingRow(
-                "Folha mensal", 12, "", "CC", "", "4009",
+                "Folha mensal", 12, "", "CC", "", "4006",
                 "Evento desconsiderado", "", "", Decimal("25"),
             )
         )
