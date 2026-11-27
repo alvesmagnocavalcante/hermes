@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from automations.conciliacao_cupons_hospedes import (
     _Coupon,
@@ -17,6 +17,7 @@ from automations.conciliacao_cupons_hospedes import (
     STATUS_RECONCILED_VALUE_MISMATCH,
     analyze,
     parse_date,
+    save_excel,
 )
 from automations.cupons_hospedes_config import (
     TRANSACTION_CODES_BY_HOTEL,
@@ -344,6 +345,14 @@ class MappingSelectionTest(TestCase):
             )
             for _ in range(2)
         ]
+        journal.extend(
+            [
+                _JournalRow("2001", "0099876", date(2026, 9, 28), Decimal("25"), "0101"),
+                _JournalRow("2001", "0099876", date(2026, 9, 28), Decimal("-5"), "0101"),
+                _JournalRow("2001", "0099877", date(2026, 9, 29), Decimal("15"), "0102"),
+                _JournalRow("9999", "0099878", date(2026, 9, 28), Decimal("40"), "0103"),
+            ]
+        )
 
         with (
             patch(
@@ -372,6 +381,26 @@ class MappingSelectionTest(TestCase):
         self.assertTrue(
             all(item.journal_value == Decimal("57.00") for item in result.coupons)
         )
+        self.assertEqual(result.total_journal, Decimal("114.00"))
+        self.assertEqual(
+            [(item.check, item.value, item.status) for item in result.journal_pending],
+            [
+                ("0099876", Decimal("20.00"), "Não localizado no BI/PDV"),
+                ("0099877", Decimal("15.00"), "Fora do período do BI/PDV"),
+            ],
+        )
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resultado.xlsx"
+            save_excel(result, output)
+            workbook = load_workbook(output, read_only=True)
+            try:
+                self.assertEqual(
+                    workbook.sheetnames, ["Resumo", "Conferencia", "Journal x BI-PDV"]
+                )
+                self.assertEqual(workbook["Journal x BI-PDV"]["A2"].value, "0099876")
+                self.assertEqual(workbook["Journal x BI-PDV"]["D2"].value, 20)
+            finally:
+                workbook.close()
 
     def test_flags_positive_reposting_when_net_total_is_different(self):
         paths = [Path("pdv.xlsx"), Path("journal.xlsx")]

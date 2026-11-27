@@ -91,6 +91,16 @@ class CouponResult:
 
 
 @dataclass(frozen=True)
+class JournalPending:
+    check: str
+    posting_date: date
+    rooms: str
+    value: Decimal
+    status: str
+    detail: str
+
+
+@dataclass(frozen=True)
 class ReconciliationResult:
     company: str
     mapping: str
@@ -98,6 +108,7 @@ class ReconciliationResult:
     journal_end: date
     coupons: list[CouponResult]
     files: tuple[str, str]
+    journal_pending: tuple[JournalPending, ...] = ()
 
     @property
     def reconciled(self) -> int:
@@ -309,6 +320,18 @@ def _read_journal(path: Path) -> list[_JournalRow]:
         workbook.close()
 
 
+def _account_prefixes(company: str) -> dict[str, str]:
+    company_name = normalize(company)
+    return next(
+        (
+            mapping
+            for hotel, mapping in ACCOUNT_CHECK_PREFIXES.items()
+            if hotel in company_name
+        ),
+        {},
+    )
+
+
 def _match_account(check: str, accounts: set[str], company: str = "") -> str | None:
     if check in accounts:
         return check
@@ -332,16 +355,8 @@ def _match_account(check: str, accounts: set[str], company: str = "") -> str | N
     if matches:
         return max(matches, key=len)
 
-    company_name = normalize(company)
-    prefixes = next(
-        (
-            mapping
-            for hotel, mapping in ACCOUNT_CHECK_PREFIXES.items()
-            if hotel in company_name
-        ),
-        None,
-    )
-    if prefixes is None or len(check) < 4:
+    prefixes = _account_prefixes(company)
+    if not prefixes or len(check) < 4:
         return None
 
     transformed_matches = [
@@ -405,6 +420,79 @@ def _mapping_matches_company(mapping_name: str, company: str) -> bool:
     return (mapping == "WIND" and "CUMBUCO" in company_name) or (
         mapping == "CUMBUCO" and "WIND" in company_name
     )
+
+
+def _journal_pending(
+    groups: dict[tuple[str, date], list[_JournalRow]],
+    resolved_accounts: dict[tuple[str, date], str],
+    coupon_totals: dict[tuple[str, date], Decimal],
+    results: list[CouponResult],
+    company: str,
+) -> tuple[JournalPending, ...]:
+    issue_dates = {day for _, day in coupon_totals}
+    first_day, last_day = min(issue_dates), max(issue_dates)
+    accounts = {account for account, _ in coupon_totals}
+    prefixes = _account_prefixes(company)
+    compared_groups = set(coupon_totals)
+    compared_groups.update(
+        (coupon.account, coupon.posting_date)
+        for coupon in results
+        if coupon.posting_date is not None
+        and coupon.status in {
+            STATUS_RECONCILED_OTHER_DATE,
+            STATUS_RECONCILED_VALUE_MISMATCH,
+        }
+    )
+    pending = []
+    for key, group in sorted(groups.items(), key=lambda pair: (pair[0][1], pair[0][0])):
+        check, day = key
+        account = resolved_accounts.get(key)
+        if (account, day) in compared_groups:
+            continue
+        total = sum((row.value for row in group), Decimal()).quantize(Decimal("0.01"))
+        if total == 0:
+            status = "Sem valor líquido no Journal"
+            detail = "A soma dos lançamentos do CHECK# na data é zero."
+        elif not first_day <= day <= last_day:
+            status = "Fora do período do BI/PDV"
+            detail = f"Emissões no BI/PDV de {first_day:%d/%m/%Y} a {last_day:%d/%m/%Y}."
+        elif account:
+            status = "Conta localizada em outra data"
+            detail = f"A conta {account} consta no BI/PDV com outra data de emissão."
+        else:
+            # Um CHECK# pode ter candidatos que o cruzamento atual não resolve.
+            has_candidate = any(
+                check.lstrip("0") == candidate.lstrip("0")
+                or (
+                    len(candidate) >= 5
+                    and candidate[0] in prefixes
+                    and check == prefixes[candidate[0]] + candidate[-4:]
+                )
+                or (
+                    len(candidate) < 5
+                    and (
+                        any(
+                            check == prefix + candidate.zfill(4)
+                            for prefix in prefixes.values()
+                        )
+                        or (
+                            check.endswith(candidate)
+                            and (candidate, day) in coupon_totals
+                            and abs(coupon_totals[(candidate, day)] - total) <= Decimal("0.01")
+                        )
+                    )
+                )
+                for candidate in accounts
+            )
+            if has_candidate:
+                status = "Para revisão"
+                detail = "Há conta candidata no BI/PDV sem correspondência segura."
+            else:
+                status = "Não localizado no BI/PDV"
+                detail = "Nenhuma conta correspondente ao CHECK# foi localizada."
+        rooms = ", ".join(sorted({row.room for row in group if row.room != "0000"}))
+        pending.append(JournalPending(check, day, rooms, total, status, detail))
+    return tuple(pending)
 
 
 # Relaciona cupom, check e conta do hóspede e classifica cada ocorrência.
@@ -477,6 +565,7 @@ def analyze(paths: list[Path]) -> ReconciliationResult:
     for row in selected_journal:
         journal_groups[(row.check, row.posting_date)].append(row)
 
+    resolved_accounts: dict[tuple[str, date], str] = {}
     for (check, posting_date), group in journal_groups.items():
         account = _resolve_account_for_group(
             check,
@@ -487,6 +576,7 @@ def analyze(paths: list[Path]) -> ReconciliationResult:
             coupon_totals,
         )
         if account:
+            resolved_accounts[(check, posting_date)] = account
             for row in group:
                 postings[account][posting_date] += row.value
                 if row.value > 0:
@@ -640,6 +730,9 @@ def analyze(paths: list[Path]) -> ReconciliationResult:
         journal_end,
         results,
         tuple(path.name for path in paths),
+        _journal_pending(
+            journal_groups, resolved_accounts, coupon_totals, results, company
+        ),
     )
 
 
@@ -730,6 +823,29 @@ def save_excel(result: ReconciliationResult, path: Path) -> None:
         detail.column_dimensions[column].width = width
     detail.freeze_panes = "A2"
     detail.auto_filter.ref = detail.dimensions
+
+    reverse = workbook.create_sheet("Journal x BI-PDV")
+    reverse.append(
+        ["CHECK#", "Data Journal", "Quarto", "Valor líquido", "Resultado", "Explicação"]
+    )
+    for item in result.journal_pending:
+        reverse.append(
+            [
+                item.check,
+                item.posting_date,
+                item.rooms,
+                float(item.value),
+                item.status,
+                item.detail,
+            ]
+        )
+    for cell in reverse["B"][1:]:
+        cell.number_format = "dd/mm/yyyy"
+    for cell in reverse["D"][1:]:
+        cell.number_format = "R$ #,##0.00"
+    for column, width in zip("ABCDEF", (18, 15, 16, 17, 38, 70)):
+        reverse.column_dimensions[column].width = width
+    reverse.auto_filter.ref = reverse.dimensions
     workbook.save(path)
 
 
