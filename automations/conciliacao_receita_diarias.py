@@ -19,6 +19,7 @@ from automations.common import money, normalize_key as normalize, nullable_decim
 from automations.excel_reader import load_workbook_compatible as load_workbook
 
 TAIBA_EXCLUSIVE_CODES = {"1011", "1111"}
+REQUIRED_DAILY_CODES = {"1002"}
 
 
 # Estruturas do resultado diário apresentado na tela e nas exportações.
@@ -122,9 +123,13 @@ def read_rules(path: Path, hotel: str) -> dict[str, tuple[str, bool, bool]]:
             if not code or code in TAIBA_EXCLUSIVE_CODES and not is_taiba:
                 continue
             daily = (
-                indexes["DIARIA"] < len(row)
-                and normalize(row[indexes["DIARIA"]]) == "SIM"
-            ) or is_taiba and code in TAIBA_EXCLUSIVE_CODES
+                code in REQUIRED_DAILY_CODES
+                or (is_taiba and code in TAIBA_EXCLUSIVE_CODES)
+                or (
+                    indexes["DIARIA"] < len(row)
+                    and normalize(row[indexes["DIARIA"]]) == "SIM"
+                )
+            )
             average = (
                 indexes["DIARIAMEDIA"] < len(row)
                 and normalize(row[indexes["DIARIAMEDIA"]]) == "SIM"
@@ -137,10 +142,6 @@ def read_rules(path: Path, hotel: str) -> dict[str, tuple[str, bool, bool]]:
                 else ""
             )
             result[code] = description, daily, average
-        if not result:
-            raise ValueError(
-                f"Nenhum TRX_CODE marcado como SIM foi encontrado para {hotel}."
-            )
         return result
     finally:
         workbook.close()
@@ -198,6 +199,10 @@ def analyze(paths: list[Path], hotel: str) -> DailyRevenueResult:
         raise ValueError("Envie uma planilha de códigos de transação e um Journal.")
     rules = read_rules(codes[0], hotel)
     journal, journal_rows = read_journal(journals[0])
+    for code in REQUIRED_DAILY_CODES.intersection(journal):
+        rules.setdefault(code, ("", True, False))
+    if not rules:
+        raise ValueError(f"Nenhum TRX_CODE válido para diárias foi encontrado para {hotel}.")
     rows = [
         DailyRevenueRow(
             code, description, daily, average, *journal.get(code, (0, Decimal()))
